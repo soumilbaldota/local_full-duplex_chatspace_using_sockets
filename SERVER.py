@@ -1,36 +1,82 @@
-from socket import *
+import argparse
+import socket
 import threading
-import time
-import sys
-time.sleep(10)
-
-def send():
-    s=socket(AF_INET,SOCK_STREAM)
-    s.bind((gethostname(),5747))
-    s.listen(5)
-    
-    while True:
-
-    	s1=input('>>>')
-    	conn,addr=s.accept()
-    	conn.send(bytes(s1.encode('utf-8')))
-    	conn.close()
+from crypto_utils import perform_handshake, recv_encrypted, send_encrypted
 
 
-def recv():
-        
-	while True:
-		s=socket(AF_INET,SOCK_STREAM)
-		s.connect((sys.argv[1],5743))
-		s1=''
-		while True:
-			msg=(s.recv(8).decode('utf-8'))
-			s1+=msg
-			if len(msg)<=0:
-				s.close()
-				print(s1)
-				break
-t1=threading.Thread(target=send)
-t1.start()
-t2=threading.Thread(target=recv)
-t2.start()
+def create_server_socket(host: str | None, port: int) -> socket.socket:
+    """Create a dual-stack IPv6/IPv4 listener when possible."""
+    if host:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        family, socktype, proto, _, sockaddr = infos[0]
+        s = socket.socket(family, socktype, proto)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(sockaddr)
+        return s
+
+    # Default: dual-stack IPv6 (::) accepting both IPv6 and IPv4 clients
+    if socket.has_ipv6:
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind(("::", port))
+            return s
+        except OSError:
+            pass
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("0.0.0.0", port))
+    return s
+
+
+def recv_loop(conn: socket.socket, aesgcm, stop_event: threading.Event) -> None:
+    try:
+        while not stop_event.is_set():
+            msg = recv_encrypted(conn, aesgcm)
+            print(f"\n[peer] {msg}\n>>> ", end="", flush=True)
+    except (ConnectionError, OSError, ValueError):
+        print("\n[system] Peer disconnected.")
+        stop_event.set()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Full-duplex IPv6/IPv4 E2EE chat server")
+    parser.add_argument("host", nargs="?", default=None, help="Optional bind address (default: :: dual-stack)")
+    parser.add_argument("--port", type=int, default=5747, help="Port to listen on (default: 5747)")
+    args = parser.parse_args()
+
+    srv = create_server_socket(args.host, args.port)
+    srv.listen(1)
+    bound_addr = srv.getsockname()
+    print(f"[system] Listening on {bound_addr[0]} port {bound_addr[1]} (IPv6/IPv4)...")
+
+    conn, addr = srv.accept()
+    print(f"[system] Connected by {addr[0]}:{addr[1]}")
+
+    aesgcm, fingerprint = perform_handshake(conn)
+    print(f"[e2ee] Session encrypted (X25519 + AES-256-GCM)")
+    print(f"[e2ee] Verify fingerprint with peer: {fingerprint}")
+
+    stop_event = threading.Event()
+    t = threading.Thread(target=recv_loop, args=(conn, aesgcm, stop_event), daemon=True)
+    t.start()
+
+    try:
+        while not stop_event.is_set():
+            msg = input(">>> ")
+            if msg.lower() in {"/quit", "/exit"}:
+                break
+            send_encrypted(conn, aesgcm, msg)
+    except (EOFError, KeyboardInterrupt, BrokenPipeError, OSError):
+        pass
+    finally:
+        stop_event.set()
+        conn.close()
+        srv.close()
+        print("[system] Closed.")
+
+
+if __name__ == "__main__":
+    main()
